@@ -1,4 +1,4 @@
-"""AgentWars: Isolation Arena -- V3.1 High-Win-Rate Tournament Agent (~250ms/match)."""
+"""AgentWars: Isolation Arena -- V3.0 Tournament Baseline with CLI Match Timing."""
 
 from __future__ import annotations
 
@@ -31,9 +31,9 @@ tournament_state: dict[str, Any] = {
 }
 
 HARD_TIMEOUT_MS = 3000
-SEARCH_BUDGET_MS = 10.0  # ~250-300ms total compute across a 28-turn match
-MIN_WORLD_WEIGHT = 0.15
-PICKUP_VALUE = 55.0
+SEARCH_BUDGET_MS = 250.0
+MIN_WORLD_WEIGHT = 0.10
+PICKUP_VALUE = 50.0
 
 TT_EXACT = 0
 TT_LOWER = 1
@@ -94,8 +94,6 @@ for _i in range(CELLS):
 CENTRE_I = _idx(CENTRE)
 CENTRE_BIT = 1 << CENTRE_I
 _CENTRE_R, _CENTRE_C = divmod(CENTRE_I, N)
-CDIST: list[int] = [abs(i // N - _CENTRE_R) + abs(i % N - _CENTRE_C) for i in range(CELLS)]
-CHEB_CENTRE: list[int] = [max(abs(i // N - _CENTRE_R), abs(i % N - _CENTRE_C)) for i in range(CELLS)]
 
 
 def _bits(m: int) -> list[int]:
@@ -199,7 +197,7 @@ def _majority(masks: list[int]) -> int:
 
 
 class OppTracker:
-    def __init__(self, opp_start: int, rng: random.Random, count: int = 24) -> None:
+    def __init__(self, opp_start: int, rng: random.Random, count: int = 32) -> None:
         self.rng = rng
         self.count = count
         self.p: list[tuple[int, int]] = [(opp_start, 0)] * count
@@ -270,7 +268,7 @@ class OppTracker:
     def consensus_hidden_trails(self) -> int:
         return _majority([tr for _, tr in self.p])
 
-    def worlds(self, exact: int | None, k: int = 2) -> list[tuple[int, int, float]]:
+    def worlds(self, exact: int | None, k: int = 3) -> list[tuple[int, int, float]]:
         if exact is not None:
             return [(exact, _majority([tr for _, tr in self.p]), 1.0)]
         groups: dict[int, list[int]] = {}
@@ -282,9 +280,9 @@ class OppTracker:
 
 
 class Searcher:
-    def __init__(self, obst: int) -> None:
+    def __init__(self, deadline_ns: int, obst: int) -> None:
         self.obst = obst
-        self.deadline = 0
+        self.deadline = deadline_ns
         self.nodes = 0
         self.evals = 0
         self.tt: dict[tuple[int, int, int, int, int, int, int], tuple[int, float, int]] = {}
@@ -296,7 +294,10 @@ class Searcher:
             lb = mask & -mask
             j = lb.bit_length() - 1
             mask ^= lb
-            res.append((-(NEIGH[j] & free).bit_count(), CDIST[j], j))
+            mob = (NEIGH[j] & free).bit_count()
+            r, c = divmod(j, N)
+            cdist = abs(r - _CENTRE_R) + abs(c - _CENTRE_C)
+            res.append((-mob, cdist, j))
         res.sort()
         return [j for _, _, j in res]
 
@@ -319,21 +320,20 @@ class Searcher:
         free = FULL & ~blocked & ~mb & ~ob
         my_t, op_t, my_cl, op_cl, my_r, op_r, contested = voronoi(me, opp, free)
 
-        # Separated components: exact space comparison
         if not pk and not contested and not (dil(my_r) & op_r):
             diff = my_t - op_t
             if diff > 0:
-                return float(min(1800, 700 + 25 * diff))
+                return float(min(1500, 600 + 20 * diff))
             if diff < 0:
-                return float(max(-1800, -700 + 25 * diff))
+                return float(max(-1500, -600 + 20 * diff))
             return 0.0
 
-        # Territory + immediate mobility
+        score = 11.0 * (my_t - op_t)
+
         my_mob = (NEIGH[me] & free).bit_count()
         op_mob = (NEIGH[opp] & free).bit_count()
-        score = 12.0 * (my_t - op_t) + 5.0 * (my_mob - op_mob)
+        score += 4.5 * (my_mob - op_mob)
 
-        # Dead-end / 1-exit bottleneck penalty (prevents self-trapping in late game)
         my_dead = 0
         tmp = my_cl
         while tmp:
@@ -352,20 +352,23 @@ class Searcher:
             if (NEIGH[idx] & (op_cl | ob)).bit_count() <= 1:
                 op_dead += 1
 
-        score -= 3.0 * (my_dead - op_dead)
+        score -= 2.5 * (my_dead - op_dead)
 
-        # Center & bomb pickup control
         if pk & (1 | 8):
+            mr, mc = divmod(me, N)
+            opr, opc = divmod(opp, N)
+            my_cdist = max(abs(mr - _CENTRE_R), abs(mc - _CENTRE_C))
+            op_cdist = max(abs(opr - _CENTRE_R), abs(opc - _CENTRE_C))
             if me == CENTRE_I or (my_cl & CENTRE_BIT):
-                score += PICKUP_VALUE if (pk & 1) else 22.0
+                score += PICKUP_VALUE if (pk & 1) else 20.0
             elif opp == CENTRE_I or (op_cl & CENTRE_BIT):
-                score -= PICKUP_VALUE if (pk & 1) else 22.0
-            score += 2.5 * (CHEB_CENTRE[opp] - CHEB_CENTRE[me])
+                score -= PICKUP_VALUE if (pk & 1) else 20.0
+            score += 2.0 * (op_cdist - my_cdist)
         elif t <= 12:
             if my_cl & CENTRE_BIT:
-                score += 6.0
+                score += 5.0
             elif op_cl & CENTRE_BIT:
-                score -= 6.0
+                score -= 5.0
 
         if pk & 16:
             score += PICKUP_VALUE
@@ -375,7 +378,7 @@ class Searcher:
 
     def maxnode(self, me, opp, blocked, bz, bt, t, depth, alpha, beta, pk=0) -> float:
         self.nodes += 1
-        if not (self.nodes & 15) and time.perf_counter_ns() > self.deadline:
+        if not (self.nodes & 63) and time.perf_counter_ns() > self.deadline:
             raise _Timeout
         mb = 1 << me
         ob = 1 << opp
@@ -396,10 +399,12 @@ class Searcher:
             _, val, flag = hit
             if flag == TT_EXACT:
                 return val
-            if flag == TT_LOWER and val > alpha:
-                alpha = val
-            elif flag == TT_UPPER and val < beta:
-                beta = val
+            if flag == TT_LOWER:
+                if val > alpha:
+                    alpha = val
+            elif flag == TT_UPPER:
+                if val < beta:
+                    beta = val
             if alpha >= beta:
                 return val
 
@@ -413,8 +418,13 @@ class Searcher:
                 if alpha >= beta:
                     break
 
-        if len(self.tt) < 60_000:
-            flag = TT_UPPER if best <= orig_alpha else (TT_LOWER if best >= orig_beta else TT_EXACT)
+        if len(self.tt) < 80_000:
+            if best <= orig_alpha:
+                flag = TT_UPPER
+            elif best >= orig_beta:
+                flag = TT_LOWER
+            else:
+                flag = TT_EXACT
             self.tt[key] = (depth, best, flag)
         return best
 
@@ -456,7 +466,7 @@ class Searcher:
         return worst
 
 
-def longest_path(pos: int, free: int, deadline_ns: int, cap: int = 600) -> int:
+def longest_path(pos: int, free: int, deadline_ns: int, cap: int = 2500) -> int:
     best = 0
     nodes = 0
     stop = False
@@ -475,7 +485,7 @@ def longest_path(pos: int, free: int, deadline_ns: int, cap: int = 600) -> int:
             if best >= limit:
                 stop = True
                 return
-        if nodes > cap or ((nodes & 15) == 0 and time.perf_counter_ns() > deadline_ns):
+        if nodes > cap or ((nodes & 63) == 0 and time.perf_counter_ns() > deadline_ns):
             stop = True
             return
         cand = NEIGH[p] & fr
@@ -507,7 +517,6 @@ class Brain:
         self.obstacles = 0
         for c in start.obstacles:
             self.obstacles |= 1 << _idx(c)
-        self.searcher = Searcher(self.obstacles)
         self.trails = 0
         self.blast_cleared = 0
         start_me = _idx(start.pos)
@@ -535,8 +544,8 @@ class Brain:
                 remaining = r
         elif dl and 0 < dl <= timeout * 1.25:
             remaining = float(dl)
-        margin = max(250.0, 0.25 * timeout)
-        budget = min(SEARCH_BUDGET_MS, max(2.0, remaining - margin))
+        margin = max(300.0, 0.25 * timeout)
+        budget = min(SEARCH_BUDGET_MS, max(40.0, remaining - margin))
         return start_ns + int(budget * 1e6)
 
     def sync(self, state: TurnState):
@@ -737,10 +746,7 @@ class Brain:
             if sealed_winning and any(a[0] == "M" for a in actions):
                 actions = [a for a in actions if a[0] != "B"]
 
-            searcher = self.searcher
-            searcher.deadline = deadline
-            searcher.nodes = 0
-            searcher.evals = 0
+            searcher = Searcher(deadline, self.obstacles)
 
             def static_key(a):
                 if a[0] == "M":
@@ -753,7 +759,7 @@ class Brain:
             single_world = len(worlds) == 1
             depth = 1
             try:
-                while depth <= 24:
+                while depth <= 40:
                     e0 = searcher.evals
                     vals = [0.0] * len(actions)
                     for opp_i, w_tr, weight in worlds:
@@ -783,7 +789,9 @@ class Brain:
                     cur_best = max(range(len(actions)), key=lambda i: vals[i])
                     best_i = cur_best
                     order = sorted(range(len(actions)), key=lambda i: -vals[i])
-                    if abs(vals[cur_best]) >= WIN * 0.5 or searcher.evals == e0:
+                    if abs(vals[cur_best]) >= WIN * 0.5:
+                        break
+                    if searcher.evals == e0:
                         break
                     depth += 1
             except _Timeout:
@@ -879,17 +887,16 @@ def on_match_end(end: EndInfo, match_state: dict[str, Any], tournament_state: di
     total_s = (now_ns - tournament_state.get("total_start_ns", now_ns)) / 1e9
     brain = match_state.get("brain")
     if brain is not None and brain.turns > 0:
-        think_ms = brain.think_ns / 1e6
-        avg_turn_ms = think_ms / brain.turns
+        avg_turn_ms = (brain.think_ns / 1e6) / brain.turns
         print(
-            f"[time] Match #{tournament_state['matches']}: agent={think_ms:.1f}ms "
-            f"(avg_turn={avg_turn_ms:.2f}ms, turns={brain.turns}) | wall={match_s:.2f}s | total={total_s:.2f}s",
+            f"[time] Match #{tournament_state['matches']}: {match_s:.2f}s "
+            f"(turns={brain.turns}, avg_turn={avg_turn_ms:.1f}ms) | Total: {total_s:.2f}s",
             file=sys.stderr,
             flush=True,
         )
     else:
         print(
-            f"[time] Match #{tournament_state['matches']}: wall={match_s:.2f}s | total={total_s:.2f}s",
+            f"[time] Match #{tournament_state['matches']}: {match_s:.2f}s | Total: {total_s:.2f}s",
             file=sys.stderr,
             flush=True,
         )
